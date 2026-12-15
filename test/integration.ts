@@ -34,7 +34,7 @@ const SUMMARY = "Goal: run grow then finish. Grow completed; next execute finish
 const HISTORY_MARKER = "OLD_HISTORY_MARKER";
 const CONTEXT_WINDOW = 200_000;
 
-type Mode = "below-threshold" | "midrun" | "batch" | "preflight";
+type Mode = "background" | "warm-input" | "below-threshold" | "midrun" | "batch" | "preflight";
 
 async function runScenario(mode: Mode, threshold = 78) {
 	const cwd = mkdtempSync(join(root, "workspace-"));
@@ -54,11 +54,13 @@ async function runScenario(mode: Mode, threshold = 78) {
 	});
 	// In-memory credential; all requests use the stream substitutes below.
 	await modelRuntime.setRuntimeApiKey("anthropic", "test-only-not-a-real-key");
-	const baseModel = modelRuntime.getModel("anthropic", "claude-sonnet-4-5");
+	const baseModel = modelRuntime.getModel("anthropic", "claude-sonnet-4-6");
 	assert.ok(baseModel, "fixture model is in Pi's static catalog");
 	const model = { ...baseModel, contextWindow: CONTEXT_WINDOW };
 	const trace: string[] = [];
 	let summaryCount = 0;
+	let releaseSummary: (() => void) | undefined;
+	const requestText: string[] = [];
 	const requests: { summary: boolean; history: boolean; toolOutput: boolean }[] = [];
 
 	function response(
@@ -91,7 +93,13 @@ async function runScenario(mode: Mode, threshold = 78) {
 		const message = response([{ type: "text", text: SUMMARY }], 500, false);
 		const stream = createAssistantMessageEventStream();
 		stream.push({ type: "start", partial: message });
-		stream.push({ type: "done", reason: "stop", message });
+		const finish = () => stream.push({ type: "done", reason: "stop", message });
+		if (mode === "background" && summaryCount === 1) {
+			// The summary cannot finish until Pi has actually requested the next turn.
+			releaseSummary = finish;
+		} else {
+			finish();
+		}
 		return stream;
 	}
 
@@ -194,6 +202,7 @@ async function runScenario(mode: Mode, threshold = 78) {
 				return streamSummary("preflight-compact");
 			}
 			const text = JSON.stringify(context.messages);
+			requestText.push(text);
 			requests.push({
 				summary: text.includes(SUMMARY),
 				history: text.includes(HISTORY_MARKER),
@@ -201,6 +210,10 @@ async function runScenario(mode: Mode, threshold = 78) {
 			});
 			const n = requests.length;
 			trace.push(`request:${n}`);
+			if (mode === "background" && n === 2) {
+				assert.ok(releaseSummary);
+				releaseSummary();
+			}
 			if (mode === "preflight") {
 				const message = response([{ type: "text", text: "DONE" }], 20_000, false);
 				const stream = createAssistantMessageEventStream();
@@ -220,7 +233,10 @@ async function runScenario(mode: Mode, threshold = 78) {
 							arguments: {},
 						}))
 					: [{ type: "text", text: "DONE" }],
-				n === 1 ? 76_000 : mode === "below-threshold" ? 164_000 : 89_000,
+				n === 1 ? 76_000
+					: mode === "background" && n === 2 ? 178_000
+					: mode === "below-threshold" || (mode === "warm-input" && n < 4) ? 164_000
+					: 89_000,
 				toolUse,
 			);
 			const stream = createAssistantMessageEventStream();
@@ -249,7 +265,11 @@ async function runScenario(mode: Mode, threshold = 78) {
 			);
 			assert.equal(trace.filter((item) => item === "tool:finish").length, 1);
 		}
+		if (mode === "warm-input") {
+			await session.prompt("NEW_PROMPT " + "p".repeat(60_000));
+		}
 		return {
+			requestText,
 			trace,
 			summaryCount,
 			requests,
@@ -261,11 +281,33 @@ async function runScenario(mode: Mode, threshold = 78) {
 	}
 }
 
-test("SDK: below configured threshold does not compact mid-run", async () => {
+test("SDK: below the threshold Pi prepares a summary without changing the active context", async () => {
 	const { summaryCount, requests, entries } = await runScenario("below-threshold", 95);
-	assert.equal(summaryCount, 0);
+	assert.equal(summaryCount, 2, "one split-turn summary for all three boundaries");
 	assert.deepEqual(requests[1], { summary: false, history: true, toolOutput: true });
 	assert.ok(!entries.some((entry) => entry.type === "compaction"));
+});
+
+test("SDK: tools continue during a slow summary and both results survive the switch", { timeout: 5000 }, async () => {
+	const { summaryCount, requests, entries, requestText } = await runScenario("background", 88);
+	assert.equal(summaryCount, 2, "one split-turn summary");
+	assert.deepEqual(requests[1], { summary: false, history: true, toolOutput: true });
+	assert.deepEqual(requests[2], { summary: true, history: false, toolOutput: true });
+	assert.match(requestText[2]!, /finished/);
+	assert.equal(entries.filter((entry) => entry.type === "compaction").length, 1);
+});
+
+test("SDK: an idle prompt reuses prepared history and is sent exactly once", async () => {
+	const { summaryCount, trace, requestText, entries } = await runScenario("warm-input", 88);
+	assert.equal(summaryCount, 2);
+	assert.ok(trace.includes("pi-before-compact:manual"));
+	assert.ok(!trace.includes("preflight-compact"));
+	assert.equal(entries.filter((entry) => entry.type === "compaction").length, 1);
+	assert.equal(requestText.length, 4);
+	assert.equal(requestText[3]!.split("NEW_PROMPT").length, 2);
+	assert.ok(requestText[3]!.includes(SUMMARY));
+	assert.match(requestText[3]!, /finished/);
+	assert.ok(!requestText[3]!.includes(HISTORY_MARKER));
 });
 
 test("SDK: turn_end auto-compacts at threshold without align on and continues seamlessly", async () => {
@@ -318,7 +360,7 @@ test("SDK: align on/off persists reserveTokens and preserves user keepRecentToke
 		refreshOnCreate: false,
 	});
 	await modelRuntime.setRuntimeApiKey("anthropic", "test-only-not-a-real-key");
-	const baseModel = modelRuntime.getModel("anthropic", "claude-sonnet-4-5");
+	const baseModel = modelRuntime.getModel("anthropic", "claude-sonnet-4-6");
 	assert.ok(baseModel);
 	const model = { ...baseModel, contextWindow: CONTEXT_WINDOW };
 	const modelKey = `${model.provider}/${model.id}`;

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased — pi-compact-ahead
+
+Prepare summaries in the background using Pi’s built-in compaction and keep newer messages intact.
+
 ## [1.4.0] - 2026-11-23
 
 ### Added

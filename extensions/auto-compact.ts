@@ -19,6 +19,8 @@ import {
 } from "@earendil-works/pi-coding-agent";
 
 const DEFAULT_THRESHOLD = 78;
+// Leave a quarter of the configured budget for work during summarization.
+const PREPARE_FRACTION = 0.75;
 /**
  * Legal threshold window: [MIN_THRESHOLD, MAX_THRESHOLD). The lower bound keeps
  * preflight meaningful: Pi's compaction keeps ~`keepRecentTokens` (20000 by
@@ -488,6 +490,7 @@ export default function (pi: ExtensionAPI) {
 	let sessionGeneration = 0;
 	/** Shared in-flight preflight compaction; resolves to the failure (or null) once the compaction attempt settles. */
 	let inFlight: Promise<Error | null> | null = null;
+	let inputTokens = 0;
 
 	/** setStatus that skips no-op writes; tool calls repeat the same pressure line many times per run. */
 	const setStatusOnce = (
@@ -503,6 +506,152 @@ export default function (pi: ExtensionAPI) {
 
 	const modelKey = (model: ExtensionContext["model"]): string | undefined =>
 		model ? `${model.provider}/${model.id}` : undefined;
+
+	// Pi owns the prompt, summarization, file tracking and persisted context.
+	const summarize = (
+		ctx: ExtensionContext,
+		preparation: CompactionPreparation,
+		signal: AbortSignal | undefined,
+	) => {
+		const registry = ctx.modelRegistry;
+		return compact(
+			preparation,
+			ctx.model!,
+			undefined,
+			undefined,
+			undefined,
+			signal,
+			ctx.thinkingLevel,
+			(model, context, options) =>
+				registry.streamSimple(
+					model,
+					context,
+					options as Parameters<typeof registry.streamSimple>[2],
+				),
+			undefined,
+			readPiRetryPolicy(pi),
+		);
+	};
+
+	type Summary = Awaited<ReturnType<typeof compact>>;
+	type BackgroundJob = {
+		controller: AbortController;
+		model: string;
+		keepRecentTokens: number;
+		branchLength: number;
+		leaf: string;
+		result: Promise<Summary | undefined>;
+	};
+	let background: BackgroundJob | undefined;
+
+	function discardBackground() {
+		const job = background;
+		background = undefined;
+		job?.controller.abort();
+	}
+
+	// Entries are append-only. Keep the original cut even as messages arrive,
+	// but reject edits, branch changes and competing compactions.
+	function currentJob(ctx: ExtensionContext) {
+		const job = background;
+		if (!job) return;
+
+		const branch = ctx.sessionManager.getBranch();
+		if (
+			modelKey(ctx.model) !== job.model ||
+			piKeepRecentTokens(readPiCompaction(pi), job.model) !== job.keepRecentTokens ||
+			branch[job.branchLength - 1]?.id !== job.leaf ||
+			branch.slice(job.branchLength).some(
+				(entry) => entry.type === "context_edit" || entry.type === "compaction",
+			)
+		) {
+			discardBackground();
+			return;
+		}
+		return job;
+	}
+
+	function prepareInBackground(ctx: ExtensionContext, preparation: CompactionPreparation) {
+		const branch = ctx.sessionManager.getBranch();
+		const leaf = branch.at(-1)?.id;
+		if (!leaf) return;
+
+		const controller = new AbortController();
+		const job: BackgroundJob = {
+			controller,
+			model: modelKey(ctx.model)!,
+			keepRecentTokens: preparation.settings.keepRecentTokens,
+			branchLength: branch.length,
+			leaf,
+			result: summarize(ctx, preparation, controller.signal).catch((error) => {
+				if (background === job) {
+					notifySafe(ctx, `Background compaction failed: ${String(error)}. Will retry at the threshold.`, "warning");
+				}
+				// Keep the failed attempt until the threshold to avoid retrying every turn.
+				return undefined;
+			}),
+		};
+		background = job;
+	}
+
+	// A large tool result or prompt may make the older cut insufficient.
+	// In that case Pi should summarize a more recent slice instead.
+	function fitsBudget(ctx: ExtensionContext, result: Summary, extraTokens: number) {
+		const entries = ctx.sessionManager.buildSessionProjection().entries;
+		const start = entries.findIndex((entry) => entry.sourceEntry.id === result.firstKeptEntryId);
+		if (start < 0 || !ctx.model) return false;
+
+		const reserve = piReserveTokens(readPiCompaction(pi), modelKey(ctx.model)!);
+		const limit = Math.min(
+			ctx.model.contextWindow * config.threshold / 100,
+			ctx.model.contextWindow - reserve,
+		);
+		let tokens = extraTokens + estimateTokens({
+			role: "user", content: result.summary, timestamp: Date.now(),
+		});
+		for (const entry of entries.slice(start)) {
+			for (const message of entry.messages) tokens += estimateTokens(message);
+		}
+		return tokens < limit;
+	}
+
+	// A failed attempt can retry on the same history. An invalidated attempt
+	// must also abandon the caller's preparation, which may now be stale.
+	async function takeBackground(
+		ctx: ExtensionContext,
+		job: BackgroundJob,
+		signal?: AbortSignal,
+		extraTokens = 0,
+	) {
+		const abort = () => {
+			if (background === job) discardBackground();
+		};
+		if (signal?.aborted) {
+			abort();
+			return null;
+		}
+		signal?.addEventListener("abort", abort, { once: true });
+		const gen = sessionGeneration;
+		const timer = setTimeout(() => {
+			if (background === job) setStatusOnce(ctx, "finishing compaction", "warning");
+		}, 300);
+		try {
+			const cancelled = new Promise<undefined>((resolve) => {
+				job.controller.signal.addEventListener("abort", () => resolve(undefined), { once: true });
+			});
+			const result = await Promise.race([job.result, cancelled]);
+			if (background !== job || currentJob(ctx) !== job) return null;
+			background = undefined;
+			if (result && fitsBudget(ctx, result, extraTokens)) return result;
+			return undefined;
+		} finally {
+			clearTimeout(timer);
+			if (gen === sessionGeneration && lastStatus === "warning:finishing compaction") {
+				setStatusOnce(ctx, undefined);
+			}
+			signal?.removeEventListener("abort", abort);
+		}
+	}
 
 	const rememberManaged = (key: string, reserveTokens: number): void => {
 		config.alignedReserveTokens = { ...config.alignedReserveTokens, [key]: reserveTokens };
@@ -626,7 +775,7 @@ export default function (pi: ExtensionAPI) {
 			current === undefined && compaction?.reserveTokens === undefined
 				? "pi default"
 				: owned
-					? "set by pi-auto-compact"
+					? "set by pi-compact-ahead"
 					: "your settings";
 		return `Pi built-in compaction triggers at ${piTriggerPercent(compaction, key, contextWindow).toFixed(0)}% (reserveTokens ${piReserveTokens(compaction, key)}, ${origin})`;
 	};
@@ -663,6 +812,8 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("session_start", (_event, ctx) => {
 		sessionGeneration++;
+		inFlight = null;
+		discardBackground();
 		lastStatus = undefined;
 		setStatus(ctx, undefined);
 		refreshAlignment(ctx);
@@ -670,13 +821,37 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("session_shutdown", () => {
 		sessionGeneration++;
+		inFlight = null;
+		discardBackground();
 	});
 
 	pi.on("model_select", (event, ctx) => {
+		discardBackground();
 		refreshAlignment(ctx, event.model);
 	});
 
+	pi.on("session_tree", discardBackground);
+
+	// Pi reports our idle ctx.compact() as manual. Leave explicit /compact
+	// commands and overflow recovery to Pi, even if a summary is ready.
+	pi.on("session_before_compact", async (event, ctx) => {
+		const preflight = event.reason === "manual" && inFlight !== null;
+		if ((!preflight && event.reason !== "threshold") || event.customInstructions !== undefined) {
+			discardBackground();
+			return;
+		}
+		const job = currentJob(ctx);
+		if (!job) return;
+		const result = await takeBackground(ctx, job, event.signal, preflight ? inputTokens : 0);
+		if (result === null) return { cancel: true };
+		if (result) {
+			return { compaction: { ...result, tokensBefore: event.preparation.tokensBefore } };
+		}
+		if (preflight) setStatusOnce(ctx, "compacting before send", "warning");
+	});
+
 	pi.on("session_compact", (_event, ctx) => {
+		discardBackground();
 		setStatusOnce(ctx, undefined);
 	});
 
@@ -795,44 +970,41 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
-	// Mid-run actionable boundary: when context exceeds the threshold and the run
-	// will continue into another model request (e.g. tool results or pending queued
-	// messages), summarize earlier turns via a CompactionEntryDraft so Pi rebuilds
-	// context and continues seamlessly without aborting the run.
 	pi.on("turn_end", async (event, ctx) => {
 		config = loadConfig(config);
 		const usage = getValidUsage(ctx);
-		if (!usage) {
-			setStatusOnce(ctx, undefined);
-			return;
-		}
-		const percent = (usage.tokens / usage.contextWindow) * 100;
-		if (percent < config.threshold) {
+		if (!usage || event.entries?.some((entry) => entry.type === "compaction")) {
+			discardBackground();
 			setStatusOnce(ctx, undefined);
 			return;
 		}
 
-		const outcome = event.outcome ?? "completed";
+		const percent = (usage.tokens / usage.contextWindow) * 100;
+		const due = percent >= config.threshold;
 		const willContinue =
 			(event.toolResults?.length ?? 0) > 0 ||
 			(event.context?.pendingMessages?.length ?? 0) > 0 ||
 			Boolean(event.continue);
-		const alreadyCompacting =
-			Array.isArray(event.entries) &&
-			event.entries.some((entry) => entry.type === "compaction");
-		if (alreadyCompacting) {
-			setStatusOnce(ctx, undefined);
+		const applyNow = due && willContinue;
+		setStatusOnce(ctx, undefined);
+
+		if (percent < config.threshold * PREPARE_FRACTION) {
+			discardBackground();
 			return;
 		}
-		if (!willContinue || outcome !== "completed") {
-			// Pi's own status bar already shows usage/window; only add the actionable hint.
-			setStatusOnce(ctx, "compact before next prompt", "warning");
+		if (
+			(event.outcome ?? "completed") !== "completed" ||
+			!ctx.model || !ctx.modelRegistry?.streamSimple || !event.context?.contextEntries
+		) {
+			if (due) setStatusOnce(ctx, "compact before next prompt", "warning");
 			return;
 		}
-		if (!ctx.model || !ctx.modelRegistry?.streamSimple || !event.context?.contextEntries) {
-			setStatusOnce(ctx, "compact before next prompt", "warning");
-			return;
-		}
+
+		const editing = event.entries?.some((entry) => entry.type === "context_edit");
+		if (editing) discardBackground();
+		const job = currentJob(ctx);
+		if (!applyNow && (job || editing || !ctx.sessionManager?.getBranch ||
+			!ctx.sessionManager.buildSessionProjection)) return;
 
 		const key = modelKey(ctx.model) ?? "";
 		const compaction = readPiCompaction(pi);
@@ -850,43 +1022,26 @@ export default function (pi: ExtensionAPI) {
 			isPersistedEntry,
 		);
 		if (!preparation) {
-			setStatusOnce(
-				ctx,
-				`context ${percent.toFixed(0)}% · nothing earlier to compact yet`,
-				"warning",
-			);
+			if (applyNow) {
+				setStatusOnce(ctx, `context ${percent.toFixed(0)}% · nothing earlier to compact yet`, "warning");
+			}
+			return;
+		}
+		if (!applyNow) {
+			prepareInBackground(ctx, preparation);
 			return;
 		}
 
 		const gen = sessionGeneration;
-		// Capture signal before awaiting: Pi's ctx.signal getter throws if the session reloads/disposes mid-flight.
 		const signal = ctx.signal;
-		setStatusOnce(
-			ctx,
-			`context ${percent.toFixed(0)}% · compacting before next turn`,
-			"warning",
-		);
 		try {
-			const result = await compact(
-				preparation,
-				ctx.model,
-				undefined,
-				undefined,
-				undefined,
-				signal,
-				ctx.thinkingLevel,
-				(model, context, options) =>
-					ctx.modelRegistry.streamSimple(
-						model,
-						context,
-						options as Parameters<typeof ctx.modelRegistry.streamSimple>[2],
-					),
-				undefined,
-				readPiRetryPolicy(pi),
-			);
-			if (gen !== sessionGeneration || signal?.aborted) {
-				return;
+			let result = job && await takeBackground(ctx, job, signal);
+			if (result === null || gen !== sessionGeneration || signal?.aborted) return;
+			if (!result) {
+				setStatusOnce(ctx, `context ${percent.toFixed(0)}% · compacting before next turn`, "warning");
+				result = await summarize(ctx, preparation, signal);
 			}
+			if (gen !== sessionGeneration || signal?.aborted) return;
 			setStatusOnce(ctx, undefined);
 			return {
 				entries: [
@@ -926,7 +1081,7 @@ export default function (pi: ExtensionAPI) {
 			return;
 		}
 		const percent = (usage.tokens / usage.contextWindow) * 100;
-		if (percent < config.threshold) {
+		if (background || percent < config.threshold) {
 			setStatusOnce(ctx, undefined);
 			return;
 		}
@@ -963,18 +1118,18 @@ export default function (pi: ExtensionAPI) {
 
 		const gen = sessionGeneration;
 		const projectedPercent = ((projected / usage.contextWindow) * 100).toFixed(1);
-		setStatusOnce(
-			ctx,
-			`projected ${projectedPercent}% · compacting before send`,
-			"warning",
-		);
+		if (!currentJob(ctx)) {
+			setStatusOnce(ctx, `projected ${projectedPercent}% · compacting before send`, "warning");
+		}
 
 		// Serialize concurrent prompts that race past Pi's own compaction guard:
 		// reuse the in-flight compaction instead of starting a second one.
 		if (!inFlight) {
-			inFlight = compactAndWait(ctx, gen);
-			void inFlight.finally(() => {
-				inFlight = null;
+			inputTokens = projected - usage.tokens;
+			const pending = compactAndWait(ctx, gen);
+			inFlight = pending;
+			void pending.finally(() => {
+				if (inFlight === pending) inFlight = null;
 			});
 		}
 		const error = await inFlight;

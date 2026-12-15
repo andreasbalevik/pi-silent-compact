@@ -393,8 +393,16 @@ test("session switch mid-compaction: stale callbacks never touch UI", async () =
 		onCompact: () => undefined,
 	});
 	const pending = pi.fireInput({ text: "hi" }, h.ctx);
-	pi.fireSessionStart(makeCtx({ usage: undefined }).ctx); // bumps generation
+	const next = makeCtx({ usage: { tokens: 90, contextWindow: 100 } });
+	pi.fireSessionStart(next.ctx);
+	const nextPending = pi.fireInput({ text: "new session" }, next.ctx);
+	assert.equal(next.compacts.length, 1);
 	h.compacts[0]!.onComplete?.({});
+	await pending;
+	const concurrent = pi.fireInput({ text: "still same session" }, next.ctx);
+	assert.equal(next.compacts.length, 1);
+	next.compacts[0]!.onComplete?.({});
+	await Promise.all([nextPending, concurrent]);
 	assert.equal((await pending).action, "continue");
 	assert.equal(
 		h.statuses.length,
@@ -1120,4 +1128,111 @@ test("turn_end preserves cumulative readFiles and modifiedFiles across fromHook 
 		writeConfig({ threshold: 78 });
 		rmSync(SETTINGS_FILE, { force: true });
 	}
+});
+
+function backgroundScenario() {
+	writeConfig({ threshold: 78 });
+	const mock = makePi();
+	const pi = install(mock);
+	const usage = { tokens: 600_000, contextWindow: 1_000_000 };
+	const contextEntries = makeBoundaryContextEntries([
+		{ id: "old", role: "user", text: "old " + "a".repeat(100_000) },
+		{ id: "kept", role: "user", text: "recent " + "b".repeat(100_000) },
+	]);
+	const streams: ReturnType<typeof createAssistantMessageEventStream>[] = [];
+	const h = makeCtx({
+		usage,
+		streamSimple: () => {
+			const stream = createAssistantMessageEventStream();
+			streams.push(stream);
+			return stream;
+		},
+	});
+	const branch = contextEntries.map((entry) => entry.sourceEntry);
+	h.ctx.sessionManager = {
+		getBranch: () => branch,
+		getEntry: (id: string) => branch.find((entry) => entry.id === id),
+		buildSessionProjection: () => ({ entries: contextEntries }),
+	};
+	const turn = () => pi.fireTurnEnd(h.ctx, {
+		outcome: "completed",
+		toolResults: [{ role: "toolResult" }],
+		context: { contextEntries, pendingMessages: [] },
+	});
+	function finish(index: number, text: string) {
+		streams[index]!.push({ type: "done", reason: "stop", message: makeAssistantResponse(text) });
+	}
+	return { mock, pi, usage, turn, streams, h, finish, branch };
+}
+
+test("a branch switch while waiting never applies or retries the old summary", async () => {
+	const { mock, usage, turn, streams, finish, branch } = backgroundScenario();
+	await turn();
+	usage.tokens = 800_000;
+	const pending = turn();
+	branch.length = 0;
+	mock.events.get("session_tree")![0]!({}, {});
+	finish(0, "Old branch");
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.equal(streams.length, 1);
+	assert.deepEqual(await pending, [undefined]);
+});
+
+test("a failed background summary retries once at the threshold without blocking earlier turns", async () => {
+	const { pi, usage, turn, streams, h, finish } = backgroundScenario();
+	await turn();
+	const message = makeAssistantResponse("");
+	streams[0]!.push({ type: "error", reason: "error", error: {
+		...message, stopReason: "error", errorMessage: "provider failed",
+	} });
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.equal(h.notifies.at(-1)?.kind, "warning");
+	await turn();
+	assert.equal(streams.length, 1);
+	assert.equal((await pi.fireInput({ text: "go", streamingBehavior: "steer" }, h.ctx)).action, "continue");
+	usage.tokens = 800_000;
+	const pending = turn();
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.equal(streams.length, 2);
+	finish(1, "Fresh summary");
+	const [result] = await pending;
+	assert.equal(result.entries[0].summary, "Fresh summary");
+});
+
+test("manual compaction stays under Pi's control while a summary is being prepared", async () => {
+	const { mock, turn, h, finish } = backgroundScenario();
+	await turn();
+	const before = mock.events.get("session_before_compact")![0]!;
+	assert.equal(await before({ reason: "manual" }, h.ctx), undefined);
+	finish(0, "Discarded");
+	assert.equal(h.notifies.length, 0);
+});
+
+test("Pi's threshold check reuses the prepared cut with the current token count", async () => {
+	const { mock, turn, h, finish } = backgroundScenario();
+	await turn();
+	finish(0, "Ready");
+	const before = mock.events.get("session_before_compact")![0]!;
+	const result = await before({
+		reason: "threshold",
+		preparation: { tokensBefore: 820_000 },
+	}, h.ctx);
+	assert.equal(result.compaction.summary, "Ready");
+	assert.equal(result.compaction.tokensBefore, 820_000);
+	assert.equal(result.compaction.firstKeptEntryId, "kept");
+});
+
+test("a large input that would still exceed the limit falls back to Pi's newer cut", async () => {
+	const { mock, pi, turn, h, finish } = backgroundScenario();
+	await turn();
+	finish(0, "Too early");
+	const pending = pi.fireInput({ text: "x".repeat(3_100_000) }, h.ctx);
+	const before = mock.events.get("session_before_compact")![0]!;
+	const result = await before({
+		reason: "manual",
+		preparation: { tokensBefore: 600_000 },
+	}, h.ctx);
+	assert.equal(result, undefined);
+	h.compacts[0]!.onComplete?.({});
+	assert.equal((await pending).action, "continue");
 });
