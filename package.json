@@ -1,5 +1,5 @@
 {
-  "name": "pi-compact-ahead",
+  "name": "pi-silent-compact",
   "version": "1.4.0",
   "description": "Prepare Pi context summaries in the background to reduce pauses during compaction.",
   "type": "module",
@@ -13,11 +13,11 @@
   "author": "Chasen Liao",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/andreasbalevik/pi-auto-compact.git"
+    "url": "git+https://github.com/andreasbalevik/pi-silent-compact.git"
   },
-  "homepage": "https://github.com/andreasbalevik/pi-auto-compact#readme",
+  "homepage": "https://github.com/andreasbalevik/pi-silent-compact#readme",
   "bugs": {
-    "url": "https://github.com/andreasbalevik/pi-auto-compact/issues"
+    "url": "https://github.com/andreasbalevik/pi-silent-compact/issues"
   },
   "files": [
     "extensions",

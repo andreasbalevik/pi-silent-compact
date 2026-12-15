@@ -775,7 +775,7 @@ export default function (pi: ExtensionAPI) {
 			current === undefined && compaction?.reserveTokens === undefined
 				? "pi default"
 				: owned
-					? "set by pi-compact-ahead"
+					? "set by pi-silent-compact"
 					: "your settings";
 		return `Pi built-in compaction triggers at ${piTriggerPercent(compaction, key, contextWindow).toFixed(0)}% (reserveTokens ${piReserveTokens(compaction, key)}, ${origin})`;
 	};

@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased — pi-compact-ahead
+## Unreleased — pi-silent-compact
 
 Prepare summaries in the background using Pi’s built-in compaction and keep newer messages intact.
 

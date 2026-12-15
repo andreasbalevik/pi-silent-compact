@@ -1,4 +1,4 @@
-# pi-compact-ahead
+# pi-silent-compact
 
 Pi summarizes older messages in the background while you keep working. When compaction is due, Pi can reuse the summary and keep newer messages and tool results intact.
 
@@ -8,7 +8,7 @@ This fork of [pi-auto-compact](https://github.com/Chasen-Liao/pi-auto-compact) u
 
 ```sh
 pi remove npm:pi-auto-compact  # only if installed via npm
-pi install git:github.com/andreasbalevik/pi-auto-compact
+pi install git:github.com/andreasbalevik/pi-silent-compact
 ```
 
 Restart Pi or run `/reload`.
