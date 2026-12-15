@@ -126,6 +126,8 @@ interface CtxHarness {
 	ctx: any;
 	compacts: CompactHandler[];
 	statuses: (string | undefined)[];
+	statusUpdates: { key: string; text: string | undefined }[];
+	colors: string[];
 	notifies: { text: string; kind: string }[];
 }
 
@@ -215,17 +217,23 @@ function makeCtx(opts: {
 				opts.onCompact?.(handlers);
 			},
 			ui: {
-				setStatus: (_key: string, text: string | undefined) => {
+				setStatus: (key: string, text: string | undefined) => {
 					harness.statuses.push(text);
+					harness.statusUpdates.push({ key, text });
 				},
 				notify: (text: string, kind: string) => {
 					harness.notifies.push({ text, kind });
 				},
-				theme: { fg: (_kind: string, text: string) => text },
+				theme: { fg: (kind: string, text: string) => {
+					harness.colors.push(kind);
+					return text;
+				} },
 			},
 		},
 		compacts,
 		statuses: [],
+		statusUpdates: [],
+		colors: [],
 		notifies: [],
 	};
 	return harness;
@@ -882,7 +890,11 @@ test("session_compact clears stale compact-before-next-prompt status", async () 
 	await pi.fireTurnEnd(h.ctx);
 	assert.equal(h.statuses.at(-1), "compact before next prompt");
 	pi.fireSessionCompact(h.ctx);
-	assert.equal(h.statuses.at(-1), undefined);
+	assert.deepEqual(h.statusUpdates.slice(-2), [
+		{ key: "pi-auto-compact", text: undefined },
+		{ key: "pi-silent-compact", text: "●" },
+	]);
+	assert.equal(h.colors.at(-1), "success");
 });
 
 test("align off removes only reserveTokens and keeps user keepRecentTokens", async () => {
@@ -1162,8 +1174,123 @@ function backgroundScenario() {
 	function finish(index: number, text: string) {
 		streams[index]!.push({ type: "done", reason: "stop", message: makeAssistantResponse(text) });
 	}
-	return { mock, pi, usage, turn, streams, h, finish, branch };
+	return { mock, pi, usage, turn, streams, h, finish, branch, contextEntries };
 }
+
+test("the indicator shows preparation, readiness, and background failure", async () => {
+	const { turn, streams, h, finish, mock } = backgroundScenario();
+	await turn();
+	assert.deepEqual(h.statusUpdates.at(-1), { key: "pi-silent-compact", text: "●" });
+	assert.equal(h.colors.at(-1), "warning");
+	finish(0, "Ready");
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.equal(h.colors.at(-1), "success");
+	mock.events.get("session_tree")![0]!({}, {});
+	assert.deepEqual(h.statusUpdates.at(-1), { key: "pi-silent-compact", text: undefined });
+
+	await turn();
+	streams[1]!.push({ type: "error", reason: "error", error: {
+		...makeAssistantResponse(""), stopReason: "error", errorMessage: "provider failed",
+	} });
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.equal(h.colors.at(-1), "error");
+	assert.equal(h.notifies.at(-1)?.kind, "warning");
+});
+
+test("a retained slice that already exceeds the budget skips the slow old summary", async () => {
+	const { usage, turn, streams, finish, branch, contextEntries } = backgroundScenario();
+	await turn();
+	const huge = makeBoundaryContextEntries([
+		{ id: "huge", role: "toolResult", text: "x".repeat(3_200_000) },
+	])[0]!;
+	branch.push(huge.sourceEntry);
+	contextEntries.push(huge);
+	usage.tokens = 999_000;
+	const pending = turn();
+	await new Promise((resolve) => setImmediate(resolve));
+	const startedNewSummary = streams.length === 2;
+	if (startedNewSummary) finish(1, "Newer summary");
+	finish(0, "Old summary");
+	await pending;
+	assert.equal(startedNewSummary, true);
+});
+
+test("a slow background summary does not block a safe next turn and is reused later", async () => {
+	const { usage, turn, streams, finish } = backgroundScenario();
+	await turn();
+	usage.tokens = 800_000;
+	const pending = turn();
+	const continued = await Promise.race([
+		pending.then(() => true),
+		new Promise<boolean>((resolve) => setImmediate(() => resolve(false))),
+	]);
+	finish(0, "Prepared summary");
+	await pending;
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.equal(continued, true, "the next turn does not wait for the summary");
+	const [result] = await turn();
+	assert.equal(result.entries[0].summary, "Prepared summary");
+	assert.equal(streams.length, 1);
+});
+
+test("a slow summary is awaited when the model output allowance needs the remaining space", async () => {
+	const { usage, turn, finish, h } = backgroundScenario();
+	h.ctx.model = { ...h.ctx.model, maxTokens: 250_000 };
+	await turn();
+	usage.tokens = 800_000;
+	const pending = turn();
+	const continued = await Promise.race([
+		pending.then(() => true),
+		new Promise<boolean>((resolve) => setImmediate(() => resolve(false))),
+	]);
+	finish(0, "Prepared summary");
+	const [result] = await pending;
+	assert.equal(continued, false);
+	assert.equal(result.entries[0].summary, "Prepared summary");
+});
+
+test("a slow summary is awaited when Pi's safety reserve is reached", async () => {
+	const { usage, turn, finish } = backgroundScenario();
+	await turn();
+	usage.tokens = 999_000;
+	const pending = turn();
+	const continued = await Promise.race([
+		pending.then(() => true),
+		new Promise<boolean>((resolve) => setImmediate(() => resolve(false))),
+	]);
+	finish(0, "Prepared summary");
+	const [result] = await pending;
+	assert.equal(continued, false, "the safety boundary still blocks the next turn");
+	assert.equal(result.entries[0].summary, "Prepared summary");
+});
+
+test("a prompt does not wait for a slow summary while it fits within the safety reserve", async () => {
+	const { pi, usage, turn, finish, h } = backgroundScenario();
+	await turn();
+	usage.tokens = 800_000;
+	const pending = pi.fireInput({ text: "Continue" }, h.ctx);
+	const continued = await Promise.race([
+		pending.then(() => true),
+		new Promise<boolean>((resolve) => setImmediate(() => resolve(false))),
+	]);
+	if (!continued) h.compacts[0]?.onComplete?.({});
+	finish(0, "Prepared summary");
+	assert.equal((await pending).action, "continue");
+	assert.equal(continued, true);
+	assert.equal(h.compacts.length, 0);
+});
+
+test("Pi compaction updates the indicator on start, error, and cancellation", async () => {
+	const mock = makePi();
+	install(mock);
+	const h = makeCtx({ usage: { tokens: 90, contextWindow: 100 } });
+	await mock.events.get("session_before_compact")![0]!({ reason: "manual" }, h.ctx);
+	assert.equal(h.colors.at(-1), "warning");
+	mock.events.get("session_compact_failed")![0]!({ aborted: false }, h.ctx);
+	assert.equal(h.colors.at(-1), "error");
+	mock.events.get("session_compact_failed")![0]!({ aborted: true }, h.ctx);
+	assert.deepEqual(h.statusUpdates.at(-1), { key: "pi-silent-compact", text: undefined });
+});
 
 test("a branch switch while waiting never applies or retries the old summary", async () => {
 	const { mock, usage, turn, streams, finish, branch } = backgroundScenario();

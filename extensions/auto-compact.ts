@@ -32,6 +32,7 @@ const PREPARE_FRACTION = 0.75;
 const MIN_THRESHOLD = 30;
 const MAX_THRESHOLD = 99;
 const STATUS_KEY = "pi-auto-compact";
+const INDICATOR_KEY = "pi-silent-compact";
 const CONFIG_FILE = join(getAgentDir(), "pi-auto-compact.json");
 /** Pi's own settings file. Alignment writes one compaction budget per model into it. */
 const SETTINGS_FILE = join(getAgentDir(), "settings.json");
@@ -507,6 +508,30 @@ export default function (pi: ExtensionAPI) {
 	const modelKey = (model: ExtensionContext["model"]): string | undefined =>
 		model ? `${model.provider}/${model.id}` : undefined;
 
+	const setIndicator = (
+		ctx: ExtensionContext,
+		state: "warning" | "success" | "error" | undefined,
+	): void => {
+		if (!ctx.hasUI) return;
+		try {
+			ctx.ui.setStatus(INDICATOR_KEY, state ? ctx.ui.theme.fg(state, "●") : undefined);
+		} catch {
+			// Status updates must not interrupt the agent or a session switch.
+		}
+	};
+
+	// Do not defer past Pi's reserve or the model's maximum output allowance.
+	// Usage includes the latest provider count and estimated trailing tool results.
+	function hasSafeHeadroom(ctx: ExtensionContext, usage: { tokens: number; contextWindow: number }, extraTokens = 0) {
+		const model = ctx.model;
+		if (!model || model.contextWindow !== usage.contextWindow) return false;
+		const reserve = Math.max(
+			piReserveTokens(readPiCompaction(pi), modelKey(model)!),
+			model.maxTokens ?? 0,
+		);
+		return usage.tokens + extraTokens < usage.contextWindow - reserve;
+	}
+
 	// Pi owns the prompt, summarization, file tracking and persisted context.
 	const summarize = (
 		ctx: ExtensionContext,
@@ -540,6 +565,10 @@ export default function (pi: ExtensionAPI) {
 		keepRecentTokens: number;
 		branchLength: number;
 		leaf: string;
+		firstKeptEntryId: string;
+		pending: boolean;
+		ctx: ExtensionContext;
+		generation: number;
 		result: Promise<Summary | undefined>;
 	};
 	let background: BackgroundJob | undefined;
@@ -548,6 +577,7 @@ export default function (pi: ExtensionAPI) {
 		const job = background;
 		background = undefined;
 		job?.controller.abort();
+		if (job && job.generation === sessionGeneration) setIndicator(job.ctx, undefined);
 	}
 
 	// Entries are append-only. Keep the original cut even as messages arrive,
@@ -583,22 +613,36 @@ export default function (pi: ExtensionAPI) {
 			keepRecentTokens: preparation.settings.keepRecentTokens,
 			branchLength: branch.length,
 			leaf,
-			result: summarize(ctx, preparation, controller.signal).catch((error) => {
-				if (background === job) {
-					notifySafe(ctx, `Background compaction failed: ${String(error)}. Will retry at the threshold.`, "warning");
-				}
-				// Keep the failed attempt until the threshold to avoid retrying every turn.
-				return undefined;
-			}),
+			firstKeptEntryId: preparation.firstKeptEntryId,
+			pending: true,
+			ctx,
+			generation: sessionGeneration,
+			result: summarize(ctx, preparation, controller.signal).then(
+				(result) => {
+					job.pending = false;
+					if (background === job && job.generation === sessionGeneration) setIndicator(ctx, "success");
+					return result;
+				},
+				(error) => {
+					job.pending = false;
+					if (background === job && job.generation === sessionGeneration) {
+						setIndicator(ctx, "error");
+						notifySafe(ctx, `Background compaction failed: ${String(error)}. Will retry at the threshold.`, "warning");
+					}
+					// Keep the failed attempt until the threshold to avoid retrying every turn.
+					return undefined;
+				},
+			),
 		};
 		background = job;
+		setIndicator(ctx, "warning");
 	}
 
-	// A large tool result or prompt may make the older cut insufficient.
-	// In that case Pi should summarize a more recent slice instead.
-	function fitsBudget(ctx: ExtensionContext, result: Summary, extraTokens: number) {
+	// Check the retained slice even before the summary finishes. If it alone
+	// exceeds the budget, waiting for the old cut cannot make it usable.
+	function fitsBudget(ctx: ExtensionContext, firstKeptEntryId: string, extraTokens: number, summary = "") {
 		const entries = ctx.sessionManager.buildSessionProjection().entries;
-		const start = entries.findIndex((entry) => entry.sourceEntry.id === result.firstKeptEntryId);
+		const start = entries.findIndex((entry) => entry.sourceEntry.id === firstKeptEntryId);
 		if (start < 0 || !ctx.model) return false;
 
 		const reserve = piReserveTokens(readPiCompaction(pi), modelKey(ctx.model)!);
@@ -607,7 +651,7 @@ export default function (pi: ExtensionAPI) {
 			ctx.model.contextWindow - reserve,
 		);
 		let tokens = extraTokens + estimateTokens({
-			role: "user", content: result.summary, timestamp: Date.now(),
+			role: "user", content: summary, timestamp: Date.now(),
 		});
 		for (const entry of entries.slice(start)) {
 			for (const message of entry.messages) tokens += estimateTokens(message);
@@ -630,6 +674,10 @@ export default function (pi: ExtensionAPI) {
 			abort();
 			return null;
 		}
+		if (!fitsBudget(ctx, job.firstKeptEntryId, extraTokens)) {
+			discardBackground();
+			return undefined;
+		}
 		signal?.addEventListener("abort", abort, { once: true });
 		const gen = sessionGeneration;
 		const timer = setTimeout(() => {
@@ -642,7 +690,8 @@ export default function (pi: ExtensionAPI) {
 			const result = await Promise.race([job.result, cancelled]);
 			if (background !== job || currentJob(ctx) !== job) return null;
 			background = undefined;
-			if (result && fitsBudget(ctx, result, extraTokens)) return result;
+			if (result && fitsBudget(ctx, result.firstKeptEntryId, extraTokens, result.summary)) return result;
+			setIndicator(ctx, undefined);
 			return undefined;
 		} finally {
 			clearTimeout(timer);
@@ -816,6 +865,7 @@ export default function (pi: ExtensionAPI) {
 		discardBackground();
 		lastStatus = undefined;
 		setStatus(ctx, undefined);
+		setIndicator(ctx, undefined);
 		refreshAlignment(ctx);
 	});
 
@@ -827,10 +877,14 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("model_select", (event, ctx) => {
 		discardBackground();
+		setIndicator(ctx, undefined);
 		refreshAlignment(ctx, event.model);
 	});
 
-	pi.on("session_tree", discardBackground);
+	pi.on("session_tree", (_event, ctx) => {
+		discardBackground();
+		setIndicator(ctx, undefined);
+	});
 
 	// Pi reports our idle ctx.compact() as manual. Leave explicit /compact
 	// commands and overflow recovery to Pi, even if a summary is ready.
@@ -838,21 +892,28 @@ export default function (pi: ExtensionAPI) {
 		const preflight = event.reason === "manual" && inFlight !== null;
 		if ((!preflight && event.reason !== "threshold") || event.customInstructions !== undefined) {
 			discardBackground();
+			setIndicator(ctx, "warning");
 			return;
 		}
 		const job = currentJob(ctx);
+		setIndicator(ctx, "warning");
 		if (!job) return;
 		const result = await takeBackground(ctx, job, event.signal, preflight ? inputTokens : 0);
 		if (result === null) return { cancel: true };
 		if (result) {
 			return { compaction: { ...result, tokensBefore: event.preparation.tokensBefore } };
 		}
+		setIndicator(ctx, "warning");
 		if (preflight) setStatusOnce(ctx, "compacting before send", "warning");
 	});
 
 	pi.on("session_compact", (_event, ctx) => {
 		discardBackground();
 		setStatusOnce(ctx, undefined);
+		setIndicator(ctx, "success");
+	});
+	pi.on("session_compact_failed", (event, ctx) => {
+		setIndicator(ctx, event.aborted ? undefined : "error");
 	});
 
 	pi.registerCommand("compact-threshold", {
@@ -1002,7 +1063,15 @@ export default function (pi: ExtensionAPI) {
 
 		const editing = event.entries?.some((entry) => entry.type === "context_edit");
 		if (editing) discardBackground();
-		const job = currentJob(ctx);
+		let job = currentJob(ctx);
+		if (job && applyNow && !fitsBudget(ctx, job.firstKeptEntryId, 0)) {
+			discardBackground();
+			job = undefined;
+		}
+		if (
+			applyNow && job?.pending && !editing && !(event.entries?.length) &&
+			!(event.context?.pendingMessages?.length) && hasSafeHeadroom(ctx, usage)
+		) return;
 		if (!applyNow && (job || editing || !ctx.sessionManager?.getBranch ||
 			!ctx.sessionManager.buildSessionProjection)) return;
 
@@ -1038,10 +1107,12 @@ export default function (pi: ExtensionAPI) {
 			let result = job && await takeBackground(ctx, job, signal);
 			if (result === null || gen !== sessionGeneration || signal?.aborted) return;
 			if (!result) {
+				setIndicator(ctx, "warning");
 				setStatusOnce(ctx, `context ${percent.toFixed(0)}% · compacting before next turn`, "warning");
 				result = await summarize(ctx, preparation, signal);
 			}
 			if (gen !== sessionGeneration || signal?.aborted) return;
+			setIndicator(ctx, "success");
 			setStatusOnce(ctx, undefined);
 			return {
 				entries: [
@@ -1060,6 +1131,7 @@ export default function (pi: ExtensionAPI) {
 				return;
 			}
 			const message = error instanceof Error ? error.message : String(error);
+			setIndicator(ctx, "error");
 			setStatusOnce(ctx, "mid-run compact failed", "error");
 			notifySafe(
 				ctx,
@@ -1116,9 +1188,15 @@ export default function (pi: ExtensionAPI) {
 		if (projected < usage.contextWindow * (config.threshold / 100))
 			return { action: "continue" };
 
+		const job = currentJob(ctx);
+		if (job?.pending && !inFlight && fitsBudget(ctx, job.firstKeptEntryId, projected - usage.tokens) &&
+			hasSafeHeadroom(ctx, usage, projected - usage.tokens)) {
+			return { action: "continue" };
+		}
+
 		const gen = sessionGeneration;
 		const projectedPercent = ((projected / usage.contextWindow) * 100).toFixed(1);
-		if (!currentJob(ctx)) {
+		if (!job) {
 			setStatusOnce(ctx, `projected ${projectedPercent}% · compacting before send`, "warning");
 		}
 

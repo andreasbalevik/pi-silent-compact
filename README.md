@@ -15,7 +15,9 @@ Restart Pi or run `/reload`.
 
 ## How it works
 
-By default, preparation starts after a completed turn at **58.5%** context usage. At **78%**, Pi can apply the summary between tool batches or before your next prompt. Pi uses your current model and its built-in instructions. Manual `/compact` and overflow recovery still work as usual.
+By default, preparation starts after a completed turn at **58.5%** context usage. At **78%**, Pi can apply the summary between tool batches or before your next prompt. If preparation is still running, work can continue while the estimated context leaves room for Pi's reserve and the model's maximum output. Pi uses your current model and its built-in instructions. Manual `/compact` and overflow recovery still work as usual.
+
+A small footer dot uses the theme's warning color while preparing, its success color when a summary is ready or compaction has finished, and its error color if preparation fails. A ready summary has not necessarily been applied yet.
 
 Background work costs tokens even if you stop early. You may still wait if context grows quickly or the provider queues requests.
 

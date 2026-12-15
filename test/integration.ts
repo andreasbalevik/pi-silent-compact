@@ -34,7 +34,7 @@ const SUMMARY = "Goal: run grow then finish. Grow completed; next execute finish
 const HISTORY_MARKER = "OLD_HISTORY_MARKER";
 const CONTEXT_WINDOW = 200_000;
 
-type Mode = "background" | "warm-input" | "below-threshold" | "midrun" | "batch" | "preflight";
+type Mode = "background" | "overlap" | "warm-input" | "below-threshold" | "midrun" | "batch" | "preflight";
 
 async function runScenario(mode: Mode, threshold = 78) {
 	const cwd = mkdtempSync(join(root, "workspace-"));
@@ -56,7 +56,7 @@ async function runScenario(mode: Mode, threshold = 78) {
 	await modelRuntime.setRuntimeApiKey("anthropic", "test-only-not-a-real-key");
 	const baseModel = modelRuntime.getModel("anthropic", "claude-sonnet-4-6");
 	assert.ok(baseModel, "fixture model is in Pi's static catalog");
-	const model = { ...baseModel, contextWindow: CONTEXT_WINDOW };
+	const model = { ...baseModel, contextWindow: CONTEXT_WINDOW, maxTokens: 8_000 };
 	const trace: string[] = [];
 	let summaryCount = 0;
 	let releaseSummary: (() => void) | undefined;
@@ -94,9 +94,10 @@ async function runScenario(mode: Mode, threshold = 78) {
 		const stream = createAssistantMessageEventStream();
 		stream.push({ type: "start", partial: message });
 		const finish = () => stream.push({ type: "done", reason: "stop", message });
-		if (mode === "background" && summaryCount === 1) {
-			// The summary cannot finish until Pi has actually requested the next turn.
+		if ((mode === "background" || mode === "overlap") && summaryCount === 1) {
+			// Release a blocking baseline so the test reports wrong ordering instead of hanging.
 			releaseSummary = finish;
+			if (mode === "overlap") setTimeout(finish, 300).unref();
 		} else {
 			finish();
 		}
@@ -210,7 +211,7 @@ async function runScenario(mode: Mode, threshold = 78) {
 			});
 			const n = requests.length;
 			trace.push(`request:${n}`);
-			if (mode === "background" && n === 2) {
+			if ((mode === "background" && n === 2) || (mode === "overlap" && n === 3)) {
 				assert.ok(releaseSummary);
 				releaseSummary();
 			}
@@ -234,7 +235,7 @@ async function runScenario(mode: Mode, threshold = 78) {
 						}))
 					: [{ type: "text", text: "DONE" }],
 				n === 1 ? 76_000
-					: mode === "background" && n === 2 ? 178_000
+					: (mode === "background" && n === 2) || (mode === "overlap" && n >= 2) ? 178_000
 					: mode === "below-threshold" || (mode === "warm-input" && n < 4) ? 164_000
 					: 89_000,
 				toolUse,
@@ -265,8 +266,9 @@ async function runScenario(mode: Mode, threshold = 78) {
 			);
 			assert.equal(trace.filter((item) => item === "tool:finish").length, 1);
 		}
-		if (mode === "warm-input") {
-			await session.prompt("NEW_PROMPT " + "p".repeat(60_000));
+		if (mode === "warm-input" || mode === "overlap") {
+			await new Promise((resolve) => setImmediate(resolve));
+			await session.prompt("NEW_PROMPT " + "p".repeat(mode === "overlap" ? 1 : 60_000));
 		}
 		return {
 			requestText,
@@ -295,6 +297,17 @@ test("SDK: tools continue during a slow summary and both results survive the swi
 	assert.deepEqual(requests[2], { summary: true, history: false, toolOutput: true });
 	assert.match(requestText[2]!, /finished/);
 	assert.equal(entries.filter((entry) => entry.type === "compaction").length, 1);
+});
+
+test("SDK: a slow summary does not delay a safe turn past the soft threshold", { timeout: 5000 }, async () => {
+	const { requests, requestText, trace, entries } = await runScenario("overlap", 88);
+	assert.deepEqual(requests[2], { summary: false, history: true, toolOutput: true });
+	assert.ok(trace.indexOf("request:3") < trace.indexOf("pi-before-compact:manual"));
+	assert.equal(requests.length, 4);
+	assert.equal(entries.filter((entry) => entry.type === "compaction").length, 1);
+	assert.ok(requestText[3]!.includes(SUMMARY));
+	assert.match(requestText[3]!, /finished/);
+	assert.equal(requestText[3]!.split("NEW_PROMPT").length, 2);
 });
 
 test("SDK: an idle prompt reuses prepared history and is sent exactly once", async () => {
