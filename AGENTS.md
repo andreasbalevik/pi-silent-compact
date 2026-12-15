@@ -1,5 +1,16 @@
 # AGENTS.md
 
+## Purpose and principles
+
+Reduce user-visible waits for context compaction so the user and agent can keep working, without losing newer events or weakening Pi’s safeguards.
+
+- **Outcome over activity:** A completed background summary is useful only when it helps reduce waiting. Account for token costs and work that is never used.
+- **Preserve constraints:** Keep newer messages and tool results; reject stale or unsuitable summaries. Do not interrupt active tool batches.
+- **Simplest responsible path:** Reuse Pi’s mechanisms where they meet the need. Add complexity only for a concrete outcome or risk.
+- **Evidence over assumptions:** Distinguish test results from real-provider behavior. Measure waiting and costs before claiming an improvement.
+- **Consider the whole workflow:** Evaluate context quality, failures, retries and downstream effects, not just the speed of one compaction.
+
+
 Pi 扩展：在发 prompt 前按用量百分比预检（`input`），并在运行中工具批次结束后通过 Pi 可操作边界（`turn_end` + `CompactionEntryDraft`）自动压缩后无缝续跑；`tool_call` 只报状态。
 
 源码只有 `extensions/auto-compact.ts`，无构建。peer `@earendil-works/pi-coding-agent >=0.99.0`（Node `>=22.19.0`）。类型和隔离 SDK 调度基线 1.6.0；真实 provider CLI 端到端基线仍是 0.99.1。
@@ -57,4 +68,4 @@ npm view pi-auto-compact version
 
 ## 当前
 
-准备发布 `1.4.0`。开发依赖已对齐 npm latest pi 1.6.0，已补齐运行中 `turn_end` 自动压缩续跑及代码审校修复，类型检查与 40 条测试通过。未重跑真实 provider CLI 端到端；`alignPiThreshold` 仍默认关闭，不改用户全局配置。
+准备发布 `1.5.0`。默认阈值从 78% 降至 66%（后台准备从 49.5% 开始）。开发依赖已对齐 npm latest pi 1.6.0，已补齐运行中 `turn_end` 自动压缩续跑及代码审校修复，类型检查与 56 条测试通过。未重跑真实 provider CLI 端到端；`alignPiThreshold` 仍默认关闭，不改用户全局配置。

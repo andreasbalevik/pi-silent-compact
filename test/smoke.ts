@@ -303,6 +303,7 @@ test("projected over threshold: compact once, then send", async () => {
 });
 
 test("image prompts project image cost into usage (text alone stays below)", async () => {
+	writeConfig({ threshold: 78 });
 	const pi = install(makePi());
 	const textOnly = makeCtx({ usage: { tokens: 76, contextWindow: 100 } });
 	await pi.fireInput({ text: "hi" }, textOnly.ctx);
@@ -699,6 +700,7 @@ test("reset clears the threshold and the managed reserve", async () => {
 	);
 	await pi.command("compact-threshold").handler("reset", h.ctx);
 	assert.ok(!existsSync(CONFIG_FILE), "config file removed");
+	assert.match(h.notifies.at(-1)!.text, /reset to 66%/);
 	assert.equal(readPiSettings().compaction, undefined, "pi's compaction block is cleaned up");
 	rmSync(SETTINGS_FILE, { force: true });
 });
@@ -1176,6 +1178,57 @@ function backgroundScenario() {
 	}
 	return { mock, pi, usage, turn, streams, h, finish, branch, contextEntries };
 }
+
+test("default threshold prepares at 49.5% without applying before 66%", async () => {
+	const scenario = (tokens: number) => {
+		rmSync(CONFIG_FILE, { force: true }); // no config: extension defaults apply
+		const pi = install(makePi());
+		const streams: ReturnType<typeof createAssistantMessageEventStream>[] = [];
+		const contextEntries = makeBoundaryContextEntries([
+			{ id: "old", role: "user", text: "old " + "a".repeat(100_000) },
+			{ id: "kept", role: "user", text: "recent " + "b".repeat(100_000) },
+		]);
+		const h = makeCtx({
+			usage: { tokens, contextWindow: 1_000_000 },
+			streamSimple: () => {
+				const stream = createAssistantMessageEventStream();
+				streams.push(stream);
+				return stream;
+			},
+		});
+		const branch = contextEntries.map((entry) => entry.sourceEntry);
+		h.ctx.sessionManager = {
+			getBranch: () => branch,
+			getEntry: (id: string) => branch.find((entry) => entry.id === id),
+			buildSessionProjection: () => ({ entries: contextEntries }),
+		};
+		return { pi, h, streams, contextEntries, branch };
+	};
+
+	// 49% is below the preparation line (75% of the 66% default): nothing starts.
+	{
+		const { pi, h, streams, contextEntries } = scenario(490_000);
+		const [result] = await pi.fireTurnEnd(h.ctx, {
+			outcome: "completed",
+			toolResults: [],
+			context: { contextEntries, pendingMessages: [] },
+		});
+		assert.equal(result, undefined);
+		assert.equal(streams.length, 0);
+	}
+	// 50% is past it: preparation starts in the background, but nothing is
+	// applied yet because the run is not continuing and 66% is not reached.
+	{
+		const { pi, h, streams, contextEntries } = scenario(500_000);
+		const [result] = await pi.fireTurnEnd(h.ctx, {
+			outcome: "completed",
+			toolResults: [],
+			context: { contextEntries, pendingMessages: [] },
+		});
+		assert.equal(result, undefined);
+		assert.equal(streams.length, 1);
+	}
+});
 
 test("the indicator shows preparation, readiness, and background failure", async () => {
 	const { turn, streams, h, finish, mock } = backgroundScenario();

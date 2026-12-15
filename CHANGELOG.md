@@ -4,6 +4,10 @@
 
 Prepare summaries in the background using Pi’s built-in compaction and keep newer messages intact.
 
+### Changed
+
+- Default auto-compaction threshold lowered from 78% to 66%, so background preparation starts at 49.5% instead of 58.5% and the prepared summary is ready earlier.
+
 ## [1.4.0] - 2026-11-23
 
 ### Added

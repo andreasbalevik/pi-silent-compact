@@ -18,7 +18,9 @@ import {
 	type ProjectedSessionEntry,
 } from "@earendil-works/pi-coding-agent";
 
-const DEFAULT_THRESHOLD = 78;
+// Two thirds by default: background preparation (75% of the threshold) then
+// already starts at 49.5%, leaving the near-ready summary extra room to settle.
+const DEFAULT_THRESHOLD = 66;
 // Leave a quarter of the configured budget for work during summarization.
 const PREPARE_FRACTION = 0.75;
 /**
@@ -202,7 +204,7 @@ const COMMAND_COMPLETIONS: CompletionItems = [
 	{
 		value: "reset",
 		label: "reset",
-		description: "Reset threshold to default (78%) and clear alignment",
+		description: `Reset threshold to default (${DEFAULT_THRESHOLD}%) and clear alignment`,
 	},
 ];
 
