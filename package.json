@@ -1,6 +1,6 @@
 {
   "name": "pi-silent-compact",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "description": "Prepare Pi context summaries in the background to reduce pauses during compaction.",
   "type": "module",
   "keywords": [
