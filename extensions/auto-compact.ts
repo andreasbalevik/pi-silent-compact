@@ -18,8 +18,9 @@ import {
 	type ProjectedSessionEntry,
 } from "@earendil-works/pi-coding-agent";
 
-// Two thirds by default: background preparation (75% of the threshold) then
-// already starts at 49.5%, leaving the near-ready summary extra room to settle.
+// Two thirds by default: background preparation starts at 75% of the
+// threshold (49.5%), or earlier once one safe turn of history sits above
+// keepRecentTokens (prepareFloorTokens), whichever comes first.
 const DEFAULT_THRESHOLD = 66;
 // Leave a quarter of the configured budget for work during summarization.
 const PREPARE_FRACTION = 0.75;
@@ -534,6 +535,31 @@ export default function (pi: ExtensionAPI) {
 		return usage.tokens + extraTokens < usage.contextWindow - reserve;
 	}
 
+	// Context size at the first turn_end that sees the latest applied
+	// compaction entry. The absolute preparation floor counts new history
+	// from here, so a large kept slice alone never retriggers preparation.
+	let compactedBaselineTokens = 0;
+	let compactedBaselineEntryId: string | undefined;
+
+	function resetPrepareBaseline() {
+		compactedBaselineTokens = 0;
+		compactedBaselineEntryId = undefined;
+	}
+
+	// Absolute floor for background preparation: worthwhile once the history
+	// above what Pi keeps verbatim is at least one safe turn (the same reserve /
+	// output allowance hasSafeHeadroom uses). A percent-of-window line alone
+	// never fires on large or defaulted windows, however long the history is.
+	// After a compaction the floor counts from the post-compaction baseline.
+	function prepareFloorTokens(ctx: ExtensionContext): number {
+		const model = ctx.model;
+		if (!model) return Infinity;
+		const key = modelKey(model)!;
+		const compaction = readPiCompaction(pi);
+		const headroom = Math.max(piReserveTokens(compaction, key), model.maxTokens ?? 0);
+		return Math.max(piKeepRecentTokens(compaction, key), compactedBaselineTokens) + headroom;
+	}
+
 	// Pi owns the prompt, summarization, file tracking and persisted context.
 	const summarize = (
 		ctx: ExtensionContext,
@@ -865,6 +891,7 @@ export default function (pi: ExtensionAPI) {
 		sessionGeneration++;
 		inFlight = null;
 		discardBackground();
+		resetPrepareBaseline();
 		lastStatus = undefined;
 		setStatus(ctx, undefined);
 		setIndicator(ctx, undefined);
@@ -875,16 +902,19 @@ export default function (pi: ExtensionAPI) {
 		sessionGeneration++;
 		inFlight = null;
 		discardBackground();
+		resetPrepareBaseline();
 	});
 
 	pi.on("model_select", (event, ctx) => {
 		discardBackground();
+		resetPrepareBaseline();
 		setIndicator(ctx, undefined);
 		refreshAlignment(ctx, event.model);
 	});
 
 	pi.on("session_tree", (_event, ctx) => {
 		discardBackground();
+		resetPrepareBaseline();
 		setIndicator(ctx, undefined);
 	});
 
@@ -1036,6 +1066,23 @@ export default function (pi: ExtensionAPI) {
 	pi.on("turn_end", async (event, ctx) => {
 		config = loadConfig(config);
 		const usage = getValidUsage(ctx);
+		// First turn_end to see a newly applied compaction entry fixes the
+		// baseline the absolute preparation floor counts new history from.
+		if (usage) {
+			const entries = event.context?.contextEntries;
+			if (entries) {
+				for (let i = entries.length - 1; i >= 0; i--) {
+					const entry = entries[i]!;
+					if (entry.sourceEntry.type === "compaction") {
+						if (compactedBaselineEntryId !== entry.sourceEntry.id) {
+							compactedBaselineEntryId = entry.sourceEntry.id;
+							compactedBaselineTokens = usage.tokens;
+						}
+						break;
+					}
+				}
+			}
+		}
 		if (!usage || event.entries?.some((entry) => entry.type === "compaction")) {
 			discardBackground();
 			setStatusOnce(ctx, undefined);
@@ -1051,7 +1098,9 @@ export default function (pi: ExtensionAPI) {
 		const applyNow = due && willContinue;
 		setStatusOnce(ctx, undefined);
 
-		if (percent < config.threshold * PREPARE_FRACTION) {
+		// Prepare at whichever comes first: the percent line, or one safe turn
+		// of summarizable history above keepRecentTokens (prepareFloorTokens).
+		if (percent < config.threshold * PREPARE_FRACTION && usage.tokens < prepareFloorTokens(ctx)) {
 			discardBackground();
 			return;
 		}

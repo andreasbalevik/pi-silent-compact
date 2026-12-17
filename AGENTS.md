@@ -68,4 +68,4 @@ npm view pi-auto-compact version
 
 ## 当前
 
-准备发布 `1.5.0`。默认阈值从 78% 降至 66%（后台准备从 49.5% 开始）。开发依赖已对齐 npm latest pi 1.6.0，已补齐运行中 `turn_end` 自动压缩续跑及代码审校修复，类型检查与 56 条测试通过。未重跑真实 provider CLI 端到端；`alignPiThreshold` 仍默认关闭，不改用户全局配置。
+准备发布 `1.6.0`。默认阈值 66%；后台准备除 49.5% 百分比线外，也可从绝对线开始（`keepRecentTokens` 或最近一次压缩后的基线 + 一次安全余量，取大者），避免大窗口/默认窗口永远达不到百分比线。类型检查与 56 条测试通过。未重跑真实 provider CLI 端到端；`alignPiThreshold` 仍默认关闭，不改用户全局配置。

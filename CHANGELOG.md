@@ -1,12 +1,11 @@
 # Changelog
 
-## Unreleased — pi-silent-compact
-
-Prepare summaries in the background using Pi’s built-in compaction and keep newer messages intact.
+## [1.6.0] - 2026-12-17
 
 ### Changed
 
 - Default auto-compaction threshold lowered from 78% to 66%, so background preparation starts at 49.5% instead of 58.5% and the prepared summary is ready earlier.
+- Background preparation can now also start on an absolute line: one safe turn (Pi's reserve or the model's output allowance, whichever is larger) of summarizable history above `keepRecentTokens`, whichever comes first with the percent line. Large or defaulted context windows previously never reached the percent line in realistic sessions, so no summary was ready when compaction came due.
 
 ## [1.4.0] - 2026-11-23
 

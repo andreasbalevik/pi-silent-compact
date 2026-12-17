@@ -1179,9 +1179,16 @@ function backgroundScenario() {
 	return { mock, pi, usage, turn, streams, h, finish, branch, contextEntries };
 }
 
-test("default threshold prepares at 49.5% without applying before 66%", async () => {
+test("preparation starts one reserve past keepRecent tokens, well below the percent line, without applying before the threshold", async () => {
 	const scenario = (tokens: number) => {
 		rmSync(CONFIG_FILE, { force: true }); // no config: extension defaults apply
+		// Deterministic Pi compaction settings: absolute preparation line is
+		// keepRecentTokens (20000) + reserve headroom (16384) = 36384 tokens,
+		// far below 49.5% of the 1M test window.
+		writeFileSync(
+			SETTINGS_FILE,
+			JSON.stringify({ compaction: { keepRecentTokens: 20_000, reserveTokens: 16_384 } }),
+		);
 		const pi = install(makePi());
 		const streams: ReturnType<typeof createAssistantMessageEventStream>[] = [];
 		const contextEntries = makeBoundaryContextEntries([
@@ -1205,9 +1212,10 @@ test("default threshold prepares at 49.5% without applying before 66%", async ()
 		return { pi, h, streams, contextEntries, branch };
 	};
 
-	// 49% is below the preparation line (75% of the 66% default): nothing starts.
+	// 30000 tokens: below the absolute line (36384) and far below the percent
+	// line (49.5% of 1M): nothing starts.
 	{
-		const { pi, h, streams, contextEntries } = scenario(490_000);
+		const { pi, h, streams, contextEntries } = scenario(30_000);
 		const [result] = await pi.fireTurnEnd(h.ctx, {
 			outcome: "completed",
 			toolResults: [],
@@ -1216,10 +1224,11 @@ test("default threshold prepares at 49.5% without applying before 66%", async ()
 		assert.equal(result, undefined);
 		assert.equal(streams.length, 0);
 	}
-	// 50% is past it: preparation starts in the background, but nothing is
-	// applied yet because the run is not continuing and 66% is not reached.
+	// 100000 tokens (10% of the window): past the absolute line, so preparation
+	// starts in the background, but nothing is applied yet because 66% is not
+	// reached.
 	{
-		const { pi, h, streams, contextEntries } = scenario(500_000);
+		const { pi, h, streams, contextEntries } = scenario(100_000);
 		const [result] = await pi.fireTurnEnd(h.ctx, {
 			outcome: "completed",
 			toolResults: [],
