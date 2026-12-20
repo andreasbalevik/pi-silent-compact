@@ -700,7 +700,7 @@ test("reset clears the threshold and the managed reserve", async () => {
 	);
 	await pi.command("compact-threshold").handler("reset", h.ctx);
 	assert.ok(!existsSync(CONFIG_FILE), "config file removed");
-	assert.match(h.notifies.at(-1)!.text, /reset to 66%/);
+	assert.match(h.notifies.at(-1)!.text, /reset to 78%/);
 	assert.equal(readPiSettings().compaction, undefined, "pi's compaction block is cleaned up");
 	rmSync(SETTINGS_FILE, { force: true });
 });
@@ -1145,18 +1145,21 @@ test("turn_end preserves cumulative readFiles and modifiedFiles across fromHook 
 });
 
 function backgroundScenario() {
-	writeConfig({ threshold: 78 });
+	rmSync(CONFIG_FILE, { force: true });
+	writePiSettings({ compaction: { keepRecentTokens: 20_000, reserveTokens: 16_384 } });
 	const mock = makePi();
 	const pi = install(mock);
-	const usage = { tokens: 600_000, contextWindow: 1_000_000 };
+	const usage = { tokens: 700_000, contextWindow: 1_000_000 };
 	const contextEntries = makeBoundaryContextEntries([
 		{ id: "old", role: "user", text: "old " + "a".repeat(100_000) },
 		{ id: "kept", role: "user", text: "recent " + "b".repeat(100_000) },
 	]);
 	const streams: ReturnType<typeof createAssistantMessageEventStream>[] = [];
+	const reasoning: unknown[] = [];
 	const h = makeCtx({
 		usage,
-		streamSimple: () => {
+		streamSimple: (_model, _context, options) => {
+			reasoning.push(options.reasoning);
 			const stream = createAssistantMessageEventStream();
 			streams.push(stream);
 			return stream;
@@ -1176,66 +1179,64 @@ function backgroundScenario() {
 	function finish(index: number, text: string) {
 		streams[index]!.push({ type: "done", reason: "stop", message: makeAssistantResponse(text) });
 	}
-	return { mock, pi, usage, turn, streams, h, finish, branch, contextEntries };
+	return { mock, pi, usage, turn, streams, reasoning, h, finish, branch, contextEntries };
 }
 
-test("preparation starts one reserve past keepRecent tokens, well below the percent line, without applying before the threshold", async () => {
-	const scenario = (tokens: number) => {
-		rmSync(CONFIG_FILE, { force: true }); // no config: extension defaults apply
-		// Deterministic Pi compaction settings: absolute preparation line is
-		// keepRecentTokens (20000) + reserve headroom (16384) = 36384 tokens,
-		// far below 49.5% of the 1M test window.
-		writeFileSync(
-			SETTINGS_FILE,
-			JSON.stringify({ compaction: { keepRecentTokens: 20_000, reserveTokens: 16_384 } }),
-		);
-		const pi = install(makePi());
-		const streams: ReturnType<typeof createAssistantMessageEventStream>[] = [];
-		const contextEntries = makeBoundaryContextEntries([
-			{ id: "old", role: "user", text: "old " + "a".repeat(100_000) },
-			{ id: "kept", role: "user", text: "recent " + "b".repeat(100_000) },
-		]);
-		const h = makeCtx({
-			usage: { tokens, contextWindow: 1_000_000 },
-			streamSimple: () => {
-				const stream = createAssistantMessageEventStream();
-				streams.push(stream);
-				return stream;
-			},
-		});
-		const branch = contextEntries.map((entry) => entry.sourceEntry);
-		h.ctx.sessionManager = {
-			getBranch: () => branch,
-			getEntry: (id: string) => branch.find((entry) => entry.id === id),
-			buildSessionProjection: () => ({ entries: contextEntries }),
-		};
-		return { pi, h, streams, contextEntries, branch };
-	};
+test("large windows prepare at 85% of the default 78% threshold and compact at 78%", async () => {
+	const { usage, turn, streams, finish } = backgroundScenario();
+	usage.tokens = 662_999;
+	await turn();
+	assert.equal(streams.length, 0);
+	usage.tokens = 663_000;
+	assert.deepEqual(await turn(), [undefined]);
+	assert.equal(streams.length, 1);
+	finish(0, "Ready");
+	await new Promise((resolve) => setImmediate(resolve));
+	usage.tokens = 779_999;
+	assert.deepEqual(await turn(), [undefined]);
+	usage.tokens = 780_000;
+	const [result] = await turn();
+	assert.equal(result.entries[0].summary, "Ready");
+	assert.equal(streams.length, 1);
+});
 
-	// 30000 tokens: below the absolute line (36384) and far below the percent
-	// line (49.5% of 1M): nothing starts.
-	{
-		const { pi, h, streams, contextEntries } = scenario(30_000);
-		const [result] = await pi.fireTurnEnd(h.ctx, {
+test("final turns start no preparation even at the threshold", async () => {
+	const { usage, pi, h, streams, contextEntries } = backgroundScenario();
+	for (const tokens of [700_000, 780_000]) {
+		usage.tokens = tokens;
+		await pi.fireTurnEnd(h.ctx, {
 			outcome: "completed",
 			toolResults: [],
 			context: { contextEntries, pendingMessages: [] },
 		});
-		assert.equal(result, undefined);
 		assert.equal(streams.length, 0);
 	}
-	// 100000 tokens (10% of the window): past the absolute line, so preparation
-	// starts in the background, but nothing is applied yet because 66% is not
-	// reached.
-	{
-		const { pi, h, streams, contextEntries } = scenario(100_000);
-		const [result] = await pi.fireTurnEnd(h.ctx, {
-			outcome: "completed",
-			toolResults: [],
-			context: { contextEntries, pendingMessages: [] },
-		});
-		assert.equal(result, undefined);
+});
+
+test("summary requests omit reasoning even when the agent uses high thinking", async () => {
+	const { h, turn, finish, reasoning } = backgroundScenario();
+	h.ctx.model = { ...h.ctx.model, reasoning: true };
+	h.ctx.thinkingLevel = "high";
+	await turn();
+	assert.deepEqual(reasoning, [undefined]);
+	finish(0, "Ready");
+});
+
+test("a completed summary that exceeds the budget never starts a second pass at turn_end", async () => {
+	for (const size of [3_016_000, 3_200_000]) {
+		const { usage, turn, streams, finish, branch, contextEntries } = backgroundScenario();
+		await turn();
+		finish(0, "s".repeat(8_000));
+		await new Promise((resolve) => setImmediate(resolve));
+		// The retained slice either fits until the summary is counted or already exceeds 78%.
+		const newer = makeBoundaryContextEntries([{ id: "new", role: "toolResult", text: "x".repeat(size) }])[0]!;
+		branch.push(newer.sourceEntry);
+		contextEntries.push(newer);
+		usage.tokens = 900_000;
+		const pending = turn();
+		await new Promise((resolve) => setImmediate(resolve));
 		assert.equal(streams.length, 1);
+		assert.deepEqual(await pending, [undefined]);
 	}
 });
 
@@ -1419,7 +1420,7 @@ test("a large input that would still exceed the limit falls back to Pi's newer c
 	const before = mock.events.get("session_before_compact")![0]!;
 	const result = await before({
 		reason: "manual",
-		preparation: { tokensBefore: 600_000 },
+		preparation: { tokensBefore: 700_000 },
 	}, h.ctx);
 	assert.equal(result, undefined);
 	h.compacts[0]!.onComplete?.({});

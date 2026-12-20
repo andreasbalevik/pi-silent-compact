@@ -18,12 +18,8 @@ import {
 	type ProjectedSessionEntry,
 } from "@earendil-works/pi-coding-agent";
 
-// Two thirds by default: background preparation starts at 75% of the
-// threshold (49.5%), or earlier once one safe turn of history sits above
-// keepRecentTokens (prepareFloorTokens), whichever comes first.
-const DEFAULT_THRESHOLD = 66;
-// Leave a quarter of the configured budget for work during summarization.
-const PREPARE_FRACTION = 0.75;
+const DEFAULT_THRESHOLD = 78;
+const PREPARE_FRACTION = 0.85;
 /**
  * Legal threshold window: [MIN_THRESHOLD, MAX_THRESHOLD). The lower bound keeps
  * preflight meaningful: Pi's compaction keeps ~`keepRecentTokens` (20000 by
@@ -535,31 +531,6 @@ export default function (pi: ExtensionAPI) {
 		return usage.tokens + extraTokens < usage.contextWindow - reserve;
 	}
 
-	// Context size at the first turn_end that sees the latest applied
-	// compaction entry. The absolute preparation floor counts new history
-	// from here, so a large kept slice alone never retriggers preparation.
-	let compactedBaselineTokens = 0;
-	let compactedBaselineEntryId: string | undefined;
-
-	function resetPrepareBaseline() {
-		compactedBaselineTokens = 0;
-		compactedBaselineEntryId = undefined;
-	}
-
-	// Absolute floor for background preparation: worthwhile once the history
-	// above what Pi keeps verbatim is at least one safe turn (the same reserve /
-	// output allowance hasSafeHeadroom uses). A percent-of-window line alone
-	// never fires on large or defaulted windows, however long the history is.
-	// After a compaction the floor counts from the post-compaction baseline.
-	function prepareFloorTokens(ctx: ExtensionContext): number {
-		const model = ctx.model;
-		if (!model) return Infinity;
-		const key = modelKey(model)!;
-		const compaction = readPiCompaction(pi);
-		const headroom = Math.max(piReserveTokens(compaction, key), model.maxTokens ?? 0);
-		return Math.max(piKeepRecentTokens(compaction, key), compactedBaselineTokens) + headroom;
-	}
-
 	// Pi owns the prompt, summarization, file tracking and persisted context.
 	const summarize = (
 		ctx: ExtensionContext,
@@ -574,7 +545,7 @@ export default function (pi: ExtensionAPI) {
 			undefined,
 			undefined,
 			signal,
-			ctx.thinkingLevel,
+			"off",
 			(model, context, options) =>
 				registry.streamSimple(
 					model,
@@ -702,7 +673,7 @@ export default function (pi: ExtensionAPI) {
 			abort();
 			return null;
 		}
-		if (!fitsBudget(ctx, job.firstKeptEntryId, extraTokens)) {
+		if (job.pending && !fitsBudget(ctx, job.firstKeptEntryId, extraTokens)) {
 			discardBackground();
 			return undefined;
 		}
@@ -720,7 +691,9 @@ export default function (pi: ExtensionAPI) {
 			background = undefined;
 			if (result && fitsBudget(ctx, result.firstKeptEntryId, extraTokens, result.summary)) return result;
 			setIndicator(ctx, undefined);
-			return undefined;
+			// A completed summary that no longer fits must not trigger a second
+			// pass at this turn boundary. Pi can still enforce its own reserve.
+			return result ? "over-budget" as const : undefined;
 		} finally {
 			clearTimeout(timer);
 			if (gen === sessionGeneration && lastStatus === "warning:finishing compaction") {
@@ -891,7 +864,6 @@ export default function (pi: ExtensionAPI) {
 		sessionGeneration++;
 		inFlight = null;
 		discardBackground();
-		resetPrepareBaseline();
 		lastStatus = undefined;
 		setStatus(ctx, undefined);
 		setIndicator(ctx, undefined);
@@ -902,19 +874,16 @@ export default function (pi: ExtensionAPI) {
 		sessionGeneration++;
 		inFlight = null;
 		discardBackground();
-		resetPrepareBaseline();
 	});
 
 	pi.on("model_select", (event, ctx) => {
 		discardBackground();
-		resetPrepareBaseline();
 		setIndicator(ctx, undefined);
 		refreshAlignment(ctx, event.model);
 	});
 
 	pi.on("session_tree", (_event, ctx) => {
 		discardBackground();
-		resetPrepareBaseline();
 		setIndicator(ctx, undefined);
 	});
 
@@ -932,7 +901,7 @@ export default function (pi: ExtensionAPI) {
 		if (!job) return;
 		const result = await takeBackground(ctx, job, event.signal, preflight ? inputTokens : 0);
 		if (result === null) return { cancel: true };
-		if (result) {
+		if (result && result !== "over-budget") {
 			return { compaction: { ...result, tokensBefore: event.preparation.tokensBefore } };
 		}
 		setIndicator(ctx, "warning");
@@ -1066,23 +1035,6 @@ export default function (pi: ExtensionAPI) {
 	pi.on("turn_end", async (event, ctx) => {
 		config = loadConfig(config);
 		const usage = getValidUsage(ctx);
-		// First turn_end to see a newly applied compaction entry fixes the
-		// baseline the absolute preparation floor counts new history from.
-		if (usage) {
-			const entries = event.context?.contextEntries;
-			if (entries) {
-				for (let i = entries.length - 1; i >= 0; i--) {
-					const entry = entries[i]!;
-					if (entry.sourceEntry.type === "compaction") {
-						if (compactedBaselineEntryId !== entry.sourceEntry.id) {
-							compactedBaselineEntryId = entry.sourceEntry.id;
-							compactedBaselineTokens = usage.tokens;
-						}
-						break;
-					}
-				}
-			}
-		}
 		if (!usage || event.entries?.some((entry) => entry.type === "compaction")) {
 			discardBackground();
 			setStatusOnce(ctx, undefined);
@@ -1095,12 +1047,9 @@ export default function (pi: ExtensionAPI) {
 			(event.toolResults?.length ?? 0) > 0 ||
 			(event.context?.pendingMessages?.length ?? 0) > 0 ||
 			Boolean(event.continue);
-		const applyNow = due && willContinue;
 		setStatusOnce(ctx, undefined);
 
-		// Prepare at whichever comes first: the percent line, or one safe turn
-		// of summarizable history above keepRecentTokens (prepareFloorTokens).
-		if (percent < config.threshold * PREPARE_FRACTION && usage.tokens < prepareFloorTokens(ctx)) {
+		if (percent < config.threshold * PREPARE_FRACTION) {
 			discardBackground();
 			return;
 		}
@@ -1114,16 +1063,17 @@ export default function (pi: ExtensionAPI) {
 
 		const editing = event.entries?.some((entry) => entry.type === "context_edit");
 		if (editing) discardBackground();
+		if (!willContinue) return;
 		let job = currentJob(ctx);
-		if (job && applyNow && !fitsBudget(ctx, job.firstKeptEntryId, 0)) {
+		if (job?.pending && due && !fitsBudget(ctx, job.firstKeptEntryId, 0)) {
 			discardBackground();
 			job = undefined;
 		}
 		if (
-			applyNow && job?.pending && !editing && !(event.entries?.length) &&
+			due && job?.pending && !editing && !(event.entries?.length) &&
 			!(event.context?.pendingMessages?.length) && hasSafeHeadroom(ctx, usage)
 		) return;
-		if (!applyNow && (job || editing || !ctx.sessionManager?.getBranch ||
+		if (!due && (job || editing || !ctx.sessionManager?.getBranch ||
 			!ctx.sessionManager.buildSessionProjection)) return;
 
 		const key = modelKey(ctx.model) ?? "";
@@ -1142,12 +1092,12 @@ export default function (pi: ExtensionAPI) {
 			isPersistedEntry,
 		);
 		if (!preparation) {
-			if (applyNow) {
+			if (due) {
 				setStatusOnce(ctx, `context ${percent.toFixed(0)}% · nothing earlier to compact yet`, "warning");
 			}
 			return;
 		}
-		if (!applyNow) {
+		if (!due) {
 			prepareInBackground(ctx, preparation);
 			return;
 		}
@@ -1156,7 +1106,7 @@ export default function (pi: ExtensionAPI) {
 		const signal = ctx.signal;
 		try {
 			let result = job && await takeBackground(ctx, job, signal);
-			if (result === null || gen !== sessionGeneration || signal?.aborted) return;
+			if (result === null || result === "over-budget" || gen !== sessionGeneration || signal?.aborted) return;
 			if (!result) {
 				setIndicator(ctx, "warning");
 				setStatusOnce(ctx, `context ${percent.toFixed(0)}% · compacting before next turn`, "warning");
